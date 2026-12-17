@@ -1,0 +1,10 @@
+{
+  "name": "llm-guardian-scanner",
+  "version": "1.0.0",
+  "description": "LLM Security Guardian - OWASP Top 10 LLM scanner script",
+  "type": "module",
+  "main": "analyze.mjs",
+  "dependencies": {
+    "openai": "^4.0.0"
+  }
+}

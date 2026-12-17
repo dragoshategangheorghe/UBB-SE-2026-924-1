@@ -1,0 +1,228 @@
+name: 🛡️ LLM Security Guardian — PR Scan
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths-ignore:
+      - '.github/**'
+
+permissions:
+  pull-requests: write
+  contents: read
+
+jobs:
+  llm-security-scan:
+    name: OWASP LLM Security Analysis
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install scanner dependencies
+        working-directory: .github/scripts
+        run: npm install
+
+      - name: Extract PR diff (LLM-relevant files)
+        run: |
+          git fetch origin ${{ github.base_ref }}
+          git diff origin/${{ github.base_ref }}...HEAD \
+            -- '*.py' '*.ts' '*.js' '*.tsx' '*.jsx' '*.mjs' ':!.github/**' > /tmp/scan_input.txt
+          echo "Diff size: $(wc -l < /tmp/scan_input.txt) lines"
+          if [ ! -s /tmp/scan_input.txt ]; then
+            echo "SKIP_SCAN=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run LLM Security Analysis
+        if: env.SKIP_SCAN != 'true'
+        env:
+          PROMPTGUARD_API_URL: ${{ vars.PROMPTGUARD_API_URL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          SCAN_MODE: pr
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.sha }}
+          TARGET_BRANCH: ${{ github.head_ref }}
+          REPO_NAME: ${{ github.repository }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          INPUT_FILE: /tmp/scan_input.txt
+          OUTPUT_FILE: /tmp/scan_report.json
+        run: node .github/scripts/analyze.mjs
+
+      - name: Generate clean report (no LLM code changes)
+        if: env.SKIP_SCAN == 'true'
+        run: |
+          node -e "
+          const report = {
+            scanId: 'scan-' + Date.now().toString(36),
+            scanType: 'pull_request',
+            prNumber: ${{ github.event.pull_request.number }},
+            targetBranch: '${{ github.head_ref }}',
+            commitSha: '${{ github.sha }}'.substring(0,7),
+            repoName: '${{ github.event.repository.name }}',
+            author: '${{ github.event.pull_request.user.login }}',
+            startedAt: new Date().toISOString(),
+            completedAt: new Date().toISOString(),
+            durationMs: 0,
+            status: 'completed',
+            criticalCount: 0, highCount: 0, mediumCount: 0, lowCount: 0,
+            analyzedFilesCount: 0, llmTouchpointsFound: 0,
+            blocksMerge: false,
+            noLLMCode: true,
+            findings: []
+          };
+          require('fs').writeFileSync('/tmp/scan_report.json', JSON.stringify(report, null, 2));
+          "
+
+      - name: Post scan results as PR comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            let report;
+            try {
+              report = JSON.parse(fs.readFileSync('/tmp/scan_report.json', 'utf8'));
+            } catch (e) {
+              report = {
+                status: 'error', errorMessage: 'Analysis script did not produce a report.',
+                criticalCount: 0, highCount: 0, mediumCount: 0, lowCount: 0,
+                findings: [], blocksMerge: false, noLLMCode: false
+              };
+            }
+
+            const statusEmoji =
+              report.status === 'error' ? '⚠️' :
+              report.criticalCount > 0 ? '🚫' :
+              report.highCount > 0 ? '🟠' : '✅';
+
+            const statusText =
+              report.status === 'error' ? 'Analysis Error — ' + (report.errorMessage || '') :
+              report.noLLMCode ? 'No LLM Code Changes — Scan Skipped' :
+              report.criticalCount > 0 ? report.criticalCount + ' Critical Issue(s) Found — Merge Blocked' :
+              report.highCount > 0 ? report.highCount + ' High Severity Issue(s) Found' :
+              'All Clear — No Issues Found';
+
+            let findingsSection = '';
+            if (report.findings && report.findings.length > 0) {
+              findingsSection = '\n### Findings\n\n';
+              const sevEmoji = { critical: '🔴', high: '🟠', medium: '🟡', low: '🟢' };
+              for (const f of report.findings) {
+                findingsSection += `#### ${sevEmoji[f.severity] || '⚪'} ${f.severity.toUpperCase()} — ${f.title}\n`;
+                findingsSection += `**Category:** \`${f.category}\` | **File:** \`${f.filePath}:${f.lineNumber}\`\n\n`;
+                findingsSection += `${f.explanation}\n\n`;
+                if (f.remediation?.explanation) {
+                  findingsSection += `<details>\n<summary>🔧 Remediation</summary>\n\n${f.remediation.explanation}\n\n`;
+                  if (f.remediation.suggestedCodeDiff) {
+                    findingsSection += `\`\`\`diff\n${f.remediation.suggestedCodeDiff}\n\`\`\`\n`;
+                  }
+                  findingsSection += `</details>\n\n`;
+                }
+                findingsSection += '---\n\n';
+              }
+            }
+
+            const reportJson = JSON.stringify(report, null, 2);
+
+            const analyzedLine = !report.noLLMCode && report.analyzedFilesCount
+              ? `📁 **${report.analyzedFilesCount}** files analyzed · 🤖 **${report.llmTouchpointsFound}** LLM touchpoints found · ⏱️ ${((report.durationMs||0)/1000).toFixed(1)}s`
+              : '';
+
+            const body = [
+              `## ${statusEmoji} LLM Security Guardian`,
+              ``,
+              `**Status:** ${statusText}`,
+              `**Branch:** \`${{ github.head_ref }}\` → \`${{ github.base_ref }}\` | **Commit:** \`${(report.commitSha || '${{ github.sha }}').substring(0,7)}\``,
+              ``,
+              `| 🔴 Critical | 🟠 High | 🟡 Medium | 🟢 Low |`,
+              `|:-----------:|:-------:|:---------:|:------:|`,
+              `| ${report.criticalCount||0} | ${report.highCount||0} | ${report.mediumCount||0} | ${report.lowCount||0} |`,
+              ``,
+              analyzedLine,
+              findingsSection,
+              `<details>`,
+              `<summary>📊 Raw JSON Report (for PromptGuard Dashboard)</summary>`,
+              ``,
+              `<!-- LLM-GUARDIAN-REPORT-START -->`,
+              `\`\`\`json`,
+              reportJson,
+              `\`\`\``,
+              `<!-- LLM-GUARDIAN-REPORT-END -->`,
+              ``,
+              `</details>`,
+              ``,
+              `---`,
+              `*🛡️ Powered by [PromptGuard](https://github.com/${{ github.repository }}) · OWASP LLM Top 10*`
+            ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const botComment = comments.find(c =>
+              c.user.login === 'github-actions[bot]' &&
+              c.body.includes('LLM Security Guardian')
+            );
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Write Actions Summary
+        if: always()
+        run: |
+          REPORT=/tmp/scan_report.json
+          if [ -f "$REPORT" ]; then
+            CRITICAL=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.criticalCount||0))}catch(e){process.stdout.write('0')}")
+            HIGH=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.highCount||0))}catch(e){process.stdout.write('0')}")
+            MEDIUM=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.mediumCount||0))}catch(e){process.stdout.write('0')}")
+            LOW=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.lowCount||0))}catch(e){process.stdout.write('0')}")
+          else
+            CRITICAL=0; HIGH=0; MEDIUM=0; LOW=0
+          fi
+          cat >> "$GITHUB_STEP_SUMMARY" <<SUMMARY
+          # 🛡️ LLM Security Guardian — PR #${{ github.event.pull_request.number }}
+
+          **${{ github.event.pull_request.title }}**
+          Branch: \`${{ github.head_ref }}\` → \`${{ github.base_ref }}\`
+
+          | 🔴 Critical | 🟠 High | 🟡 Medium | 🟢 Low |
+          |:-----------:|:-------:|:---------:|:------:|
+          | $CRITICAL | $HIGH | $MEDIUM | $LOW |
+          SUMMARY
+
+      - name: Block merge if critical issues found
+        if: env.SKIP_SCAN != 'true'
+        run: |
+          REPORT=/tmp/scan_report.json
+          if [ -f "$REPORT" ]; then
+            CRITICAL=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.criticalCount||0))}catch(e){process.stdout.write('0')}")
+            if [ "$CRITICAL" -gt "0" ]; then
+              echo "🚫 Merge blocked: $CRITICAL critical LLM security vulnerabilities found."
+              exit 1
+            fi
+          fi
+          echo "✅ No critical issues. Merge allowed."

@@ -1,0 +1,174 @@
+name: 🛡️ LLM Security Guardian — Full Repository Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to scan'
+        required: true
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  full-repository-scan:
+    name: Full OWASP LLM Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout branch ${{ inputs.branch }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install scanner dependencies
+        working-directory: .github/scripts
+        run: npm install
+
+      - name: Collect LLM-relevant source files
+        run: |
+          echo "🔍 Searching for LLM-related code..."
+          find . -type f \( -name '*.py' -o -name '*.ts' -o -name '*.js' -o -name '*.tsx' -o -name '*.jsx' -o -name '*.mjs' \) \
+            ! -path './.git/*' \
+            ! -path './.github/*' \
+            ! -path './node_modules/*' \
+            ! -path './dist/*' \
+            ! -path './build/*' \
+            -print0 | \
+          xargs -0 grep -l -i 'openai\|langchain\|anthropic\|llm\|chatgpt\|gemini\|prompt\|completion\|embedding' 2>/dev/null \
+          | head -30 > /tmp/llm_files.txt || true
+
+          FILE_COUNT=$(wc -l < /tmp/llm_files.txt | tr -d ' ')
+          echo "Found $FILE_COUNT LLM-related files"
+          cat /tmp/llm_files.txt
+
+          if [ "$FILE_COUNT" -eq 0 ]; then
+            echo "NO_LLM_FILES=true" >> "$GITHUB_ENV"
+          else
+            # Concatenate all files with headers
+            while IFS= read -r file; do
+              echo "\n=== FILE: $file ==="
+              cat "$file"
+              echo ""
+            done < /tmp/llm_files.txt > /tmp/scan_input.txt
+            echo "Total scan input: $(wc -l < /tmp/scan_input.txt) lines"
+          fi
+
+      - name: Run LLM Security Analysis
+        if: env.NO_LLM_FILES != 'true'
+        env:
+          PROMPTGUARD_API_URL: ${{ vars.PROMPTGUARD_API_URL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          SCAN_MODE: full
+          COMMIT_SHA: ${{ github.sha }}
+          TARGET_BRANCH: ${{ inputs.branch }}
+          REPO_NAME: ${{ github.repository }}
+          PR_AUTHOR: github-actions[bot]
+          INPUT_FILE: /tmp/scan_input.txt
+          OUTPUT_FILE: /tmp/scan_report.json
+        run: node .github/scripts/analyze.mjs
+
+      - name: Generate report (no LLM files found)
+        if: env.NO_LLM_FILES == 'true'
+        run: |
+          node -e "
+          const report = {
+            scanId: 'scan-' + Date.now().toString(36),
+            scanType: 'full_repository',
+            targetBranch: '${{ inputs.branch }}',
+            commitSha: '${{ github.sha }}'.substring(0,7),
+            repoName: '${{ github.event.repository.name }}',
+            author: 'github-actions[bot]',
+            startedAt: new Date().toISOString(),
+            completedAt: new Date().toISOString(),
+            durationMs: 0,
+            status: 'completed',
+            criticalCount: 0, highCount: 0, mediumCount: 0, lowCount: 0,
+            analyzedFilesCount: 0, llmTouchpointsFound: 0,
+            blocksMerge: false, noLLMCode: true,
+            findings: []
+          };
+          require('fs').writeFileSync('/tmp/scan_report.json', JSON.stringify(report, null, 2));
+          "
+
+      - name: Upload report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-scan-${{ inputs.branch }}-${{ github.run_id }}
+          path: /tmp/scan_report.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Write Actions Summary
+        if: always()
+        run: |
+          REPORT=/tmp/scan_report.json
+          if [ -f "$REPORT" ]; then
+            CRITICAL=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.criticalCount||0))}catch(e){process.stdout.write('0')}")
+            HIGH=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.highCount||0))}catch(e){process.stdout.write('0')}")
+            MEDIUM=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.mediumCount||0))}catch(e){process.stdout.write('0')}")
+            LOW=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.lowCount||0))}catch(e){process.stdout.write('0')}")
+            FILES=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(String(r.analyzedFilesCount||0))}catch(e){process.stdout.write('0')}")
+            DURATION=$(node -e "try{const r=JSON.parse(require('fs').readFileSync('$REPORT','utf8')); process.stdout.write(((r.durationMs||0)/1000).toFixed(1)+'s')}catch(e){process.stdout.write('N/A')}")
+
+            STATUS_LINE=""
+            if [ "$CRITICAL" -gt "0" ]; then
+              STATUS_LINE="🚫 **$CRITICAL Critical Issue(s) Found**"
+            elif [ "$HIGH" -gt "0" ]; then
+              STATUS_LINE="🟠 **$HIGH High Severity Issue(s) Found**"
+            else
+              STATUS_LINE="✅ **No Critical Issues Found**"
+            fi
+
+            # Build findings list
+            FINDINGS_MD=$(node -e "
+            const fs = require('fs');
+            try {
+              const r = JSON.parse(fs.readFileSync('$REPORT','utf8'));
+              if (!r.findings || r.findings.length === 0) { process.stdout.write('> No vulnerabilities detected.'); }
+              else {
+                const sevEmoji = {critical:'🔴',high:'🟠',medium:'🟡',low:'🟢'};
+                let out = '';
+                for (const f of r.findings) {
+                  out += \`### \${sevEmoji[f.severity]||'⚪'} \${f.severity.toUpperCase()} — \${f.title}\\n\`;
+                  out += \`**\${f.category}** | \\\`\${f.filePath}:\${f.lineNumber}\\\`\\n\\n\`;
+                  out += \`\${f.explanation}\\n\\n---\\n\\n\`;
+                }
+                process.stdout.write(out);
+              }
+            } catch(e) { process.stdout.write('Could not parse findings.'); }
+            ")
+
+            cat >> "$GITHUB_STEP_SUMMARY" <<SUMMARY
+          # 🛡️ LLM Security Guardian — Full Repository Scan
+
+          **Branch:** \`${{ inputs.branch }}\` | **Commit:** \`$(echo ${{ github.sha }} | head -c 7)\` | **Duration:** $DURATION
+
+          $STATUS_LINE
+
+          | 🔴 Critical | 🟠 High | 🟡 Medium | 🟢 Low | 📁 Files |
+          |:-----------:|:-------:|:---------:|:------:|:-------:|
+          | $CRITICAL | $HIGH | $MEDIUM | $LOW | $FILES |
+
+          ## Findings
+
+          $FINDINGS_MD
+
+          ---
+          *🛡️ PromptGuard · OWASP LLM Top 10 · Full scan artifact uploaded*
+          SUMMARY
+          else
+            echo "# 🛡️ LLM Security Guardian — Full Repository Scan" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "⚠️ Report file not found. The analysis may have failed." >> "$GITHUB_STEP_SUMMARY"
+          fi
